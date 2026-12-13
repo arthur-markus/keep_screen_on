@@ -28,19 +28,19 @@ impl Backend {
     pub fn run(
         &mut self,
         viewport: egui::ViewportBuilder,
-        cc: AppCreator,
+        create_app: AppCreator,
     ) -> Result<(), anyhow::Error> {
-        let egui_ctx = egui::Context::default();
-        let app = cc(&egui_ctx);
+        let egui_context = egui::Context::default();
+        let app = create_app(&egui_context);
 
-        let mut runner = Runner {
-            egui_ctx,
-            viewport,
+        let mut runner = EventLoopRunner {
+            egui_context,
+            viewport_builder: viewport,
             app,
-            state: None,
-            textures: HashMap::new(),
-            resources: vello_cpu::Resources::new(),
-            repaint_deadline: None,
+            active_window: None,
+            texture_cache: HashMap::new(),
+            vello_resources: vello_cpu::Resources::new(),
+            next_repaint_at: None,
         };
 
         let event_loop = EventLoop::new()?;
@@ -51,288 +51,344 @@ impl Backend {
     }
 }
 
-struct WindowState {
+struct ActiveWindow {
     window: Rc<Window>,
-    _sb_ctx: Context<Rc<Window>>,
-    surface: Surface<Rc<Window>, Rc<Window>>,
-    egui_winit: egui_winit::State,
-    render_ctx: RenderContext,
-    pixmap: Pixmap,
+    _softbuffer_context: Context<Rc<Window>>,
+    window_surface: Surface<Rc<Window>, Rc<Window>>,
+    egui_winit_state: egui_winit::State,
+    canvas: RenderContext,
+    frame_buffer: Pixmap,
 }
 
-struct Runner {
-    egui_ctx: egui::Context,
-    viewport: egui::ViewportBuilder,
+struct EventLoopRunner {
+    egui_context: egui::Context,
+    viewport_builder: egui::ViewportBuilder,
     app: Box<dyn App + 'static>,
-    state: Option<WindowState>,
-    textures: HashMap<egui::TextureId, Arc<Pixmap>>,
-    resources: vello_cpu::Resources,
-    repaint_deadline: Option<Instant>,
+    active_window: Option<ActiveWindow>,
+    texture_cache: HashMap<egui::TextureId, Arc<Pixmap>>,
+    vello_resources: vello_cpu::Resources,
+    next_repaint_at: Option<Instant>,
 }
 
-impl Runner {
-    fn render(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.state.as_mut() else {
+impl EventLoopRunner {
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(active) = self.active_window.as_mut() else {
             return;
         };
 
-        let size = state.window.inner_size();
-        let (Some(w_nz), Some(h_nz)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
+        let physical_size = active.window.inner_size();
+        let (Some(surface_width), Some(surface_height)) = (
+            NonZeroU32::new(physical_size.width),
+            NonZeroU32::new(physical_size.height),
+        ) else {
             return;
         };
 
-        if state.surface.resize(w_nz, h_nz).is_err() {
+        if active
+            .window_surface
+            .resize(surface_width, surface_height)
+            .is_err()
+        {
             return;
         }
 
-        let (w, h) = (size.width as u16, size.height as u16);
+        let (width, height) = (physical_size.width as u16, physical_size.height as u16);
 
-        let raw_input = state.egui_winit.take_egui_input(&state.window);
-        let mut full_output = self
-            .egui_ctx
-            .run_ui(raw_input, |ctx| self.app.ui(ctx, &state.window));
+        let egui_input = active.egui_winit_state.take_egui_input(&active.window);
+        let mut frame_output = self
+            .egui_context
+            .run_ui(egui_input, |ui| self.app.ui(ui, &active.window));
 
-        let ppp = full_output.pixels_per_point;
+        let pixels_per_point = frame_output.pixels_per_point;
 
-        if self.egui_ctx.has_requested_repaint() {
-            state.window.request_redraw();
+        if self.egui_context.has_requested_repaint() {
+            active.window.request_redraw();
         }
 
-        state
-            .egui_winit
-            .handle_platform_output(&state.window, full_output.platform_output);
+        active
+            .egui_winit_state
+            .handle_platform_output(&active.window, frame_output.platform_output);
 
-        if let Some(root_viewport) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
-            Self::handle_viewport_commands(&root_viewport.commands, &state.window, event_loop);
+        if let Some(root_viewport) = frame_output.viewport_output.get(&egui::ViewportId::ROOT) {
+            Self::apply_window_commands(&root_viewport.commands, &active.window, event_loop);
 
-            let delay = root_viewport.repaint_delay;
-            if delay > Duration::ZERO {
-                let clamped = delay.min(Duration::from_hours(12));
-                if let Some(target) = Instant::now().checked_add(clamped) {
-                    self.repaint_deadline = Some(
-                        self.repaint_deadline
-                            .map_or(target, |existing| existing.min(target)),
+            let repaint_delay = root_viewport.repaint_delay;
+            if repaint_delay > Duration::ZERO {
+                let capped_delay = repaint_delay.min(Duration::from_hours(12));
+                if let Some(scheduled_time) = Instant::now().checked_add(capped_delay) {
+                    self.next_repaint_at = Some(
+                        self.next_repaint_at
+                            .map_or(scheduled_time, |earlier| earlier.min(scheduled_time)),
                     );
                 }
             }
         }
 
-        if state.render_ctx.width() != w || state.render_ctx.height() != h {
-            state.render_ctx = RenderContext::new(w, h);
+        if active.canvas.width() != width || active.canvas.height() != height {
+            active.canvas = RenderContext::new(width, height);
         } else {
-            state.render_ctx.reset();
+            active.canvas.reset();
         }
 
-        Self::apply_textures_delta(&mut self.textures, &mut full_output.textures_delta);
+        Self::sync_textures(&mut self.texture_cache, &mut frame_output.textures_delta);
 
-        let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let primitives = self
+            .egui_context
+            .tessellate(frame_output.shapes, pixels_per_point);
 
-        state.render_ctx.set_paint(Color::BLACK);
-        state
-            .render_ctx
-            .fill_rect(&Rect::new(0.0, 0.0, w as f64, h as f64));
+        active.canvas.set_paint(Color::BLACK);
+        active
+            .canvas
+            .fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
 
-        Self::paint_primitives(&mut state.render_ctx, &self.textures, primitives, ppp);
+        Self::draw_egui_meshes(
+            &mut active.canvas,
+            &self.texture_cache,
+            primitives,
+            pixels_per_point,
+        );
 
-        if state.pixmap.width() != w || state.pixmap.height() != h {
-            state.pixmap.resize(w, h);
+        if active.frame_buffer.width() != width || active.frame_buffer.height() != height {
+            active.frame_buffer.resize(width, height);
         }
 
-        state.render_ctx.render(&mut state.pixmap, &mut self.resources);
+        active
+            .canvas
+            .render(&mut active.frame_buffer, &mut self.vello_resources);
 
-        let Ok(mut buffer) = state.surface.buffer_mut() else {
+        Self::present_frame(&mut active.window_surface, &active.frame_buffer);
+    }
+
+    fn present_frame(
+        window_surface: &mut Surface<Rc<Window>, Rc<Window>>,
+        frame_buffer: &Pixmap,
+    ) {
+        let Ok(mut surface_buffer) = window_surface.buffer_mut() else {
             return;
         };
 
-        for (dst, px) in buffer
+        for (target_pixel, &[red, green, blue, _alpha]) in surface_buffer
             .iter_mut()
-            .zip(state.pixmap.data_as_u8_slice().as_chunks::<4>().0)
+            .zip(frame_buffer.data_as_u8_slice().as_chunks::<4>().0)
         {
-            *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+            *target_pixel = ((red as u32) << 16) | ((green as u32) << 8) | (blue as u32);
         }
 
-        let _ = buffer.present();
+        let _ = surface_buffer.present();
     }
 
-    fn paint_primitives(
-        render_ctx: &mut RenderContext,
-        textures: &HashMap<egui::TextureId, Arc<Pixmap>>,
+    fn draw_egui_meshes(
+        canvas: &mut RenderContext,
+        texture_cache: &HashMap<egui::TextureId, Arc<Pixmap>>,
         primitives: Vec<ClippedPrimitive>,
-        ppp: f32,
+        pixels_per_point: f32,
     ) {
         for clipped in primitives {
             let Primitive::Mesh(mesh) = clipped.primitive else {
                 continue;
             };
 
-            let texture = textures.get(&mesh.texture_id);
+            let mesh_texture = texture_cache.get(&mesh.texture_id);
 
-            for triangle in mesh.indices.as_chunks::<3>().0 {
-                let v0 = mesh.vertices[triangle[0] as usize];
-                let v1 = mesh.vertices[triangle[1] as usize];
-                let v2 = mesh.vertices[triangle[2] as usize];
+            for &[i0, i1, i2] in mesh.indices.as_chunks::<3>().0 {
+                let vertex0 = mesh.vertices[i0 as usize];
+                let vertex1 = mesh.vertices[i1 as usize];
+                let vertex2 = mesh.vertices[i2 as usize];
 
-                let [r, g, b, a] = v0.color.to_srgba_unmultiplied();
-                if a == 0 {
+                let [red, green, blue, alpha] = vertex0.color.to_srgba_unmultiplied();
+                if alpha == 0 {
                     continue;
                 }
 
-                let p0 = Point::new((v0.pos.x * ppp) as f64, (v0.pos.y * ppp) as f64);
-                let p1 = Point::new((v1.pos.x * ppp) as f64, (v1.pos.y * ppp) as f64);
-                let p2 = Point::new((v2.pos.x * ppp) as f64, (v2.pos.y * ppp) as f64);
+                let screen_p0 = Point::new(
+                    (vertex0.pos.x * pixels_per_point) as f64,
+                    (vertex0.pos.y * pixels_per_point) as f64,
+                );
+                let screen_p1 = Point::new(
+                    (vertex1.pos.x * pixels_per_point) as f64,
+                    (vertex1.pos.y * pixels_per_point) as f64,
+                );
+                let screen_p2 = Point::new(
+                    (vertex2.pos.x * pixels_per_point) as f64,
+                    (vertex2.pos.y * pixels_per_point) as f64,
+                );
 
-                let mut path = BezPath::new();
-                path.move_to(p0);
-                path.line_to(p1);
-                path.line_to(p2);
-                path.close_path();
+                let mut triangle_path = BezPath::new();
+                triangle_path.move_to(screen_p0);
+                triangle_path.line_to(screen_p1);
+                triangle_path.line_to(screen_p2);
+                triangle_path.close_path();
 
-                let color = Color::from_rgba8(r, g, b, a);
+                let fill_color = Color::from_rgba8(red, green, blue, alpha);
 
-                if let Some(tex) = texture {
-                    let (tw, th) = (tex.width() as f64, tex.height() as f64);
-                    let uv0 = Point::new(v0.uv.x as f64 * tw, v0.uv.y as f64 * th);
-                    let uv1 = Point::new(v1.uv.x as f64 * tw, v1.uv.y as f64 * th);
-                    let uv2 = Point::new(v2.uv.x as f64 * tw, v2.uv.y as f64 * th);
+                if let Some(texture) = mesh_texture {
+                    let (tex_width, tex_height) = (texture.width() as f64, texture.height() as f64);
+                    let tex_p0 = Point::new(
+                        vertex0.uv.x as f64 * tex_width,
+                        vertex0.uv.y as f64 * tex_height,
+                    );
+                    let tex_p1 = Point::new(
+                        vertex1.uv.x as f64 * tex_width,
+                        vertex1.uv.y as f64 * tex_height,
+                    );
+                    let tex_p2 = Point::new(
+                        vertex2.uv.x as f64 * tex_width,
+                        vertex2.uv.y as f64 * tex_height,
+                    );
 
-                    if let Some(affine) = Self::triangle_uv_to_screen(p0, p1, p2, uv0, uv1, uv2) {
-                        render_ctx.set_paint_transform(affine);
-                        render_ctx.set_tint(Some(Tint {
-                            color,
+                    if let Some(texture_to_screen) = Self::map_texture_triangle_to_screen(
+                        screen_p0, screen_p1, screen_p2, tex_p0, tex_p1, tex_p2,
+                    ) {
+                        canvas.set_paint_transform(texture_to_screen);
+                        canvas.set_tint(Some(Tint {
+                            color: fill_color,
                             mode: TintMode::Multiply,
                         }));
-                        render_ctx.set_paint(Image {
-                            image: ImageSource::Pixmap(tex.clone()),
+                        canvas.set_paint(Image {
+                            image: ImageSource::Pixmap(texture.clone()),
                             sampler: ImageSampler::default(),
                         });
-                        render_ctx.fill_path(&path);
-                        render_ctx.reset_paint_transform();
-                        render_ctx.reset_tint();
+                        canvas.fill_path(&triangle_path);
+                        canvas.reset_paint_transform();
+                        canvas.reset_tint();
                         continue;
                     }
                 }
 
-                render_ctx.set_paint(color);
-                render_ctx.fill_path(&path);
+                canvas.set_paint(fill_color);
+                canvas.fill_path(&triangle_path);
             }
         }
     }
 
-    fn color_image_to_pixmap(img: &egui::ColorImage) -> Arc<Pixmap> {
-        let mut pixmap = Pixmap::new(img.width() as u16, img.height() as u16);
-        for (chunk, px) in pixmap
+    fn egui_image_to_pixmap(image: &egui::ColorImage) -> Arc<Pixmap> {
+        let mut pixmap = Pixmap::new(image.width() as u16, image.height() as u16);
+        pixmap
             .data_as_u8_slice_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(img.pixels())
-        {
-            *chunk = px.to_array();
-        }
+            .copy_from_slice(bytemuck::cast_slice(image.pixels()));
         Arc::new(pixmap)
     }
 
-    fn triangle_uv_to_screen(
-        p0: Point,
-        p1: Point,
-        p2: Point,
-        uv0: Point,
-        uv1: Point,
-        uv2: Point,
+    fn map_texture_triangle_to_screen(
+        screen_p0: Point,
+        screen_p1: Point,
+        screen_p2: Point,
+        tex_p0: Point,
+        tex_p1: Point,
+        tex_p2: Point,
     ) -> Option<Affine> {
-        let uv_from_unit = Affine::new([
-            uv1.x - uv0.x,
-            uv1.y - uv0.y,
-            uv2.x - uv0.x,
-            uv2.y - uv0.y,
-            uv0.x,
-            uv0.y,
+        let unit_to_texture = Affine::new([
+            tex_p1.x - tex_p0.x,
+            tex_p1.y - tex_p0.y,
+            tex_p2.x - tex_p0.x,
+            tex_p2.y - tex_p0.y,
+            tex_p0.x,
+            tex_p0.y,
         ]);
-        if uv_from_unit.determinant().abs() < 1e-8 {
+        if unit_to_texture.determinant().abs() < 1e-8 {
             return None;
         }
 
-        let p_from_unit = Affine::new([
-            p1.x - p0.x,
-            p1.y - p0.y,
-            p2.x - p0.x,
-            p2.y - p0.y,
-            p0.x,
-            p0.y,
+        let unit_to_screen = Affine::new([
+            screen_p1.x - screen_p0.x,
+            screen_p1.y - screen_p0.y,
+            screen_p2.x - screen_p0.x,
+            screen_p2.y - screen_p0.y,
+            screen_p0.x,
+            screen_p0.y,
         ]);
-        Some(p_from_unit * uv_from_unit.inverse())
+        Some(unit_to_screen * unit_to_texture.inverse())
     }
 
-    fn apply_textures_delta(
-        textures: &mut HashMap<egui::TextureId, Arc<Pixmap>>,
-        delta: &mut egui::TexturesDelta,
+    fn sync_textures(
+        texture_cache: &mut HashMap<egui::TextureId, Arc<Pixmap>>,
+        textures_delta: &mut egui::TexturesDelta,
     ) {
-        for (id, image_deltas) in &delta.set {
+        for (texture_id, image_deltas) in &textures_delta.set {
             for image_delta in image_deltas {
                 let egui::ImageData::Color(color_image) = &image_delta.image;
-                if let Some([x, y]) = image_delta.pos {
-                    if let Some(existing) = textures.get_mut(id) {
-                        let pixmap = Arc::make_mut(existing);
-                        let (tex_w, tex_h) = (pixmap.width() as usize, pixmap.height() as usize);
-                        let dst = pixmap.data_as_u8_slice_mut();
-
-                        for py in 0..color_image.height() {
-                            let dst_y = y + py;
-                            if dst_y >= tex_h {
-                                break;
-                            }
-                            for px in 0..color_image.width() {
-                                let dst_x = x + px;
-                                if dst_x >= tex_w {
-                                    break;
-                                }
-                                let offset = (dst_y * tex_w + dst_x) * 4;
-                                dst[offset..offset + 4]
-                                    .copy_from_slice(&color_image[(px, py)].to_array());
-                            }
-                        }
+                if let Some([dest_x, dest_y]) = image_delta.pos {
+                    if let Some(existing_texture) = texture_cache.get_mut(texture_id) {
+                        Self::patch_pixmap_region(
+                            Arc::make_mut(existing_texture),
+                            color_image,
+                            dest_x,
+                            dest_y,
+                        );
                     }
                 } else {
-                    textures.insert(*id, Self::color_image_to_pixmap(color_image));
+                    texture_cache.insert(*texture_id, Self::egui_image_to_pixmap(color_image));
                 }
             }
         }
 
-        for id in &delta.free {
-            textures.remove(id);
+        for texture_id in &textures_delta.free {
+            texture_cache.remove(texture_id);
         }
 
-        delta.clear();
+        textures_delta.clear();
     }
 
-    fn handle_viewport_commands(
+    fn patch_pixmap_region(
+        target_pixmap: &mut Pixmap,
+        patch_image: &egui::ColorImage,
+        dest_x: usize,
+        dest_y: usize,
+    ) {
+        let (target_width, target_height) = (
+            target_pixmap.width() as usize,
+            target_pixmap.height() as usize,
+        );
+        let (patch_width, patch_height) = (patch_image.width(), patch_image.height());
+        let clipped_width = patch_width.min(target_width.saturating_sub(dest_x));
+        let clipped_height = patch_height.min(target_height.saturating_sub(dest_y));
+
+        if clipped_width == 0 {
+            return;
+        }
+
+        let source_bytes: &[u8] = bytemuck::cast_slice(patch_image.pixels());
+        let target_bytes = target_pixmap.data_as_u8_slice_mut();
+        let row_bytes = clipped_width * 4;
+
+        for row in 0..clipped_height {
+            let source_offset = row * patch_width * 4;
+            let target_offset = ((dest_y + row) * target_width + dest_x) * 4;
+            target_bytes[target_offset..target_offset + row_bytes]
+                .copy_from_slice(&source_bytes[source_offset..source_offset + row_bytes]);
+        }
+    }
+
+    fn apply_window_commands(
         commands: &[ViewportCommand],
         window: &Window,
         event_loop: &ActiveEventLoop,
     ) {
-        for cmd in commands {
-            match cmd {
+        for command in commands {
+            match command {
                 ViewportCommand::StartDrag => {
                     let _ = window.drag_window();
                 }
-                ViewportCommand::Minimized(minimize) => window.set_minimized(*minimize),
-                ViewportCommand::Maximized(maximize) => window.set_maximized(*maximize),
+                ViewportCommand::Minimized(minimized) => window.set_minimized(*minimized),
+                ViewportCommand::Maximized(maximized) => window.set_maximized(*maximized),
                 ViewportCommand::Close => event_loop.exit(),
                 _ => {}
             }
         }
     }
-    fn create_window_state(&self, event_loop: &ActiveEventLoop) -> anyhow::Result<WindowState> {
+
+    fn init_window(&self, event_loop: &ActiveEventLoop) -> anyhow::Result<ActiveWindow> {
         let window = Rc::new(egui_winit::create_window(
-            &self.egui_ctx,
+            &self.egui_context,
             event_loop,
-            &self.viewport,
+            &self.viewport_builder,
         )?);
-        let sb_ctx = Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let surface = Surface::new(&sb_ctx, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let egui_winit = egui_winit::State::new(
-            self.egui_ctx.clone(),
+        let softbuffer_context =
+            Context::new(window.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let window_surface = Surface::new(&softbuffer_context, window.clone())
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let egui_winit_state = egui_winit::State::new(
+            self.egui_context.clone(),
             egui::ViewportId::ROOT,
             &window,
             Some(window.scale_factor() as f32),
@@ -340,66 +396,72 @@ impl Runner {
             None,
         );
 
-        let size = window.inner_size();
-        let (w, h) = ((size.width as u16).max(1), (size.height as u16).max(1));
+        let physical_size = window.inner_size();
+        let (width, height) = (
+            (physical_size.width as u16).max(1),
+            (physical_size.height as u16).max(1),
+        );
 
-        Ok(WindowState {
+        Ok(ActiveWindow {
             window,
-            _sb_ctx: sb_ctx,
-            surface,
-            egui_winit,
-            render_ctx: RenderContext::new(w, h),
-            pixmap: Pixmap::new(w, h),
+            _softbuffer_context: softbuffer_context,
+            window_surface,
+            egui_winit_state,
+            canvas: RenderContext::new(width, height),
+            frame_buffer: Pixmap::new(width, height),
         })
     }
 }
 
-impl ApplicationHandler for Runner {
+impl ApplicationHandler for EventLoopRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_some() {
+        if self.active_window.is_some() {
             return;
         }
 
-        match self.create_window_state(event_loop) {
-            Ok(state) => self.state = Some(state),
+        match self.init_window(event_loop) {
+            Ok(active_window) => self.active_window = Some(active_window),
             Err(_) => event_loop.exit(),
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(state) = self.state.as_mut() else {
+        let Some(active) = self.active_window.as_mut() else {
             return;
         };
 
-        let mut redraw = state.egui_winit.on_window_event(&state.window, &event).repaint;
+        let mut needs_redraw = active
+            .egui_winit_state
+            .on_window_event(&active.window, &event)
+            .repaint;
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::ScaleFactorChanged { .. } => redraw = true,
+            WindowEvent::ScaleFactorChanged { .. } => needs_redraw = true,
             WindowEvent::RedrawRequested => {
-                self.render(event_loop);
+                self.render_frame(event_loop);
                 return;
             }
             _ => {}
         }
 
-        if redraw && let Some(state) = &self.state {
-            state.window.request_redraw();
+        if needs_redraw && let Some(active) = &self.active_window {
+            active.window.request_redraw();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
-        match self.repaint_deadline {
-            Some(when) if when <= now => {
-                self.repaint_deadline = None;
+        match self.next_repaint_at {
+            Some(deadline) if deadline <= now => {
+                self.next_repaint_at = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
-                if let Some(state) = &self.state {
-                    state.window.request_redraw();
+                if let Some(active) = &self.active_window {
+                    active.window.request_redraw();
                 }
             }
-            Some(when) => event_loop.set_control_flow(ControlFlow::WaitUntil(when)),
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
