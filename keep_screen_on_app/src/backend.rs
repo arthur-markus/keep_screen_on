@@ -18,6 +18,8 @@ use crate::app::App;
 
 pub struct Backend;
 
+pub type AppCreator = Box<dyn FnOnce(&egui::Context) -> Box<dyn App + 'static>>;
+
 impl Backend {
     pub fn new() -> Self {
         Self
@@ -26,7 +28,7 @@ impl Backend {
     pub fn run(
         &mut self,
         viewport: egui::ViewportBuilder,
-        cc: Box<dyn FnOnce(&egui::Context) -> Box<dyn App + 'static>>,
+        cc: AppCreator,
     ) -> Result<(), anyhow::Error> {
         let egui_ctx = egui::Context::default();
         let app = cc(&egui_ctx);
@@ -145,7 +147,7 @@ impl Runner {
 
         for (dst, px) in buffer
             .iter_mut()
-            .zip(state.pixmap.data_as_u8_slice().chunks_exact(4))
+            .zip(state.pixmap.data_as_u8_slice().as_chunks::<4>().0)
         {
             *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
         }
@@ -166,7 +168,7 @@ impl Runner {
 
             let texture = textures.get(&mesh.texture_id);
 
-            for triangle in mesh.indices.chunks_exact(3) {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
                 let v0 = mesh.vertices[triangle[0] as usize];
                 let v1 = mesh.vertices[triangle[1] as usize];
                 let v2 = mesh.vertices[triangle[2] as usize];
@@ -221,10 +223,12 @@ impl Runner {
         let mut pixmap = Pixmap::new(img.width() as u16, img.height() as u16);
         for (chunk, px) in pixmap
             .data_as_u8_slice_mut()
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(img.pixels())
         {
-            chunk.copy_from_slice(&px.to_array());
+            *chunk = px.to_array();
         }
         Arc::new(pixmap)
     }

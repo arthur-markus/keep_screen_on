@@ -1,5 +1,6 @@
 use anyhow::Context;
-use zbus::{Connection, Result, proxy};
+use tokio::runtime::{Builder, Runtime};
+use zbus::{proxy, Connection, Result};
 
 #[proxy(
     interface = "org.freedesktop.ScreenSaver",
@@ -12,19 +13,29 @@ trait ScreenSaver {
 }
 
 pub(crate) struct KeepScreenOn {
-    cookie: u32,
+    cookie: Option<u32>,
     conn: Connection,
+    rt: Runtime,
 }
 
 impl KeepScreenOn {
     pub(crate) fn new() -> Self {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("Failed to create an async runtime");
+
+        let conn = rt.block_on(async {
+            Connection::session()
+                .await
+                .expect("Failed to connect to D-Bus")
+        });
+
         Self {
-            cookie: 0,
-            conn: zbus::block_on(async {
-                Connection::session()
-                    .await
-                    .expect("Failed to connect to D-Bus")
-            }),
+            cookie: None,
+            conn,
+            rt,
         }
     }
 
@@ -32,28 +43,34 @@ impl KeepScreenOn {
         &mut self,
         enable: bool,
     ) -> std::result::Result<(), anyhow::Error> {
-        zbus::block_on(async {
+        self.rt.block_on(async {
             let proxy = ScreenSaverProxy::new(&self.conn)
                 .await
                 .expect("Failed to create a D-Bus Proxy");
 
             if enable {
-                self.cookie = proxy
-                    .Inhibit(
-                        "Keep Screen On".into(),
-                        "Preventing screen from sleeping".into(),
-                    )
-                    .await
-                    .context("Failed to inhibit screen saver")?;
+                if self.cookie.is_none() {
+                    self.cookie = Some(
+                        proxy
+                            .Inhibit(
+                                "Keep Screen On".into(),
+                                "Preventing screen from sleeping".into(),
+                            )
+                            .await
+                            .context("Failed to inhibit screen saver")?,
+                    );
+                }
 
                 Ok(())
             } else {
-                proxy
-                    .UnInhibit(self.cookie)
-                    .await
-                    .context("Failed to uninhibit screen saver")?;
+                if let Some(cookie) = self.cookie {
+                    proxy
+                        .UnInhibit(cookie)
+                        .await
+                        .context("Failed to uninhibit screen saver")?;
+                }
 
-                self.cookie = 0;
+                self.cookie = None;
 
                 Ok(())
             }

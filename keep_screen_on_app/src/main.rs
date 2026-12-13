@@ -11,12 +11,12 @@ fn adjust_window_size(original_size: [f32; 2], _scale_factor: f32) -> [f32; 2] {
     #[cfg(all(target_os = "linux", not(feature = "csd")))]
     {
         if ui::is_gnome_desktop() {
-            return [
+            [
                 original_size[0] + (5.0 * _scale_factor),
                 original_size[1] + (3.0 * _scale_factor),
-            ];
+            ]
         } else {
-            return original_size;
+            original_size
         }
     }
 

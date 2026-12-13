@@ -4,9 +4,6 @@ use egui::Widget;
 
 use winit::window::Window;
 
-#[cfg(feature = "csd")]
-use material_icons;
-
 use crate::app;
 
 use screen_control_library::KeepScreenOn;
@@ -52,10 +49,8 @@ pub fn is_gnome_desktop() -> bool {
         "DESKTOP_SESSION",
         "GDMSESSION",
     ] {
-        if let Ok(value) = std::env::var(env_var) {
-            if value.to_lowercase().contains("gnome") {
+        if let Ok(value) = std::env::var(env_var) && value.to_lowercase().contains("gnome") {
                 return true;
-            }
         }
     }
 
@@ -308,10 +303,10 @@ impl AppUI {
 }
 
 impl app::App for AppUI {
-    fn ui(&mut self, ui: &mut egui::Ui, window: &Window) {
+    fn ui(&mut self, ui: &mut egui::Ui, _window: &Window) {
         #[cfg(feature = "csd")]
         {
-            self.window_decorations(ui, window);
+            self.window_decorations(ui, _window);
         }
 
         #[cfg(not(feature = "csd"))]
