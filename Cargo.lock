@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "keep_screen_on"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "display-info",
@@ -1967,7 +1967,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screen_control_library"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "tokio",
