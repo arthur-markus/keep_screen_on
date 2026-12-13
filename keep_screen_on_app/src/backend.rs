@@ -44,6 +44,7 @@ impl Backend {
         };
 
         let event_loop = EventLoop::new()?;
+
         event_loop.set_control_flow(ControlFlow::Wait);
         event_loop.run_app(&mut runner)?;
 
@@ -77,6 +78,7 @@ impl EventLoopRunner {
         };
 
         let physical_size = active.window.inner_size();
+
         let (Some(surface_width), Some(surface_height)) = (
             NonZeroU32::new(physical_size.width),
             NonZeroU32::new(physical_size.height),
@@ -95,6 +97,7 @@ impl EventLoopRunner {
         let (width, height) = (physical_size.width as u16, physical_size.height as u16);
 
         let egui_input = active.egui_winit_state.take_egui_input(&active.window);
+
         let mut frame_output = self
             .egui_context
             .run_ui(egui_input, |ui| self.app.ui(ui, &active.window));
@@ -113,8 +116,10 @@ impl EventLoopRunner {
             Self::apply_window_commands(&root_viewport.commands, &active.window, event_loop);
 
             let repaint_delay = root_viewport.repaint_delay;
+
             if repaint_delay > Duration::ZERO {
                 let capped_delay = repaint_delay.min(Duration::from_hours(12));
+
                 if let Some(scheduled_time) = Instant::now().checked_add(capped_delay) {
                     self.next_repaint_at = Some(
                         self.next_repaint_at
@@ -137,6 +142,7 @@ impl EventLoopRunner {
             .tessellate(frame_output.shapes, pixels_per_point);
 
         active.canvas.set_paint(Color::BLACK);
+
         active
             .canvas
             .fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
@@ -214,23 +220,29 @@ impl EventLoopRunner {
                 );
 
                 let mut triangle_path = BezPath::new();
+
                 triangle_path.move_to(screen_p0);
+
                 triangle_path.line_to(screen_p1);
                 triangle_path.line_to(screen_p2);
+
                 triangle_path.close_path();
 
                 let fill_color = Color::from_rgba8(red, green, blue, alpha);
 
                 if let Some(texture) = mesh_texture {
                     let (tex_width, tex_height) = (texture.width() as f64, texture.height() as f64);
+
                     let tex_p0 = Point::new(
                         vertex0.uv.x as f64 * tex_width,
                         vertex0.uv.y as f64 * tex_height,
                     );
+
                     let tex_p1 = Point::new(
                         vertex1.uv.x as f64 * tex_width,
                         vertex1.uv.y as f64 * tex_height,
                     );
+
                     let tex_p2 = Point::new(
                         vertex2.uv.x as f64 * tex_width,
                         vertex2.uv.y as f64 * tex_height,
@@ -240,22 +252,29 @@ impl EventLoopRunner {
                         screen_p0, screen_p1, screen_p2, tex_p0, tex_p1, tex_p2,
                     ) {
                         canvas.set_paint_transform(texture_to_screen);
+
                         canvas.set_tint(Some(Tint {
                             color: fill_color,
                             mode: TintMode::Multiply,
                         }));
+
                         canvas.set_paint(Image {
                             image: ImageSource::Pixmap(texture.clone()),
                             sampler: ImageSampler::default(),
                         });
+
                         canvas.fill_path(&triangle_path);
+
                         canvas.reset_paint_transform();
+
                         canvas.reset_tint();
+
                         continue;
                     }
                 }
 
                 canvas.set_paint(fill_color);
+
                 canvas.fill_path(&triangle_path);
             }
         }
@@ -263,9 +282,11 @@ impl EventLoopRunner {
 
     fn egui_image_to_pixmap(image: &egui::ColorImage) -> Arc<Pixmap> {
         let mut pixmap = Pixmap::new(image.width() as u16, image.height() as u16);
+
         pixmap
             .data_as_u8_slice_mut()
             .copy_from_slice(bytemuck::cast_slice(image.pixels()));
+
         Arc::new(pixmap)
     }
 
@@ -297,6 +318,7 @@ impl EventLoopRunner {
             screen_p0.x,
             screen_p0.y,
         ]);
+
         Some(unit_to_screen * unit_to_texture.inverse())
     }
 
@@ -307,6 +329,7 @@ impl EventLoopRunner {
         for (texture_id, image_deltas) in &textures_delta.set {
             for image_delta in image_deltas {
                 let egui::ImageData::Color(color_image) = &image_delta.image;
+
                 if let Some([dest_x, dest_y]) = image_delta.pos {
                     if let Some(existing_texture) = texture_cache.get_mut(texture_id) {
                         Self::patch_pixmap_region(
@@ -339,7 +362,9 @@ impl EventLoopRunner {
             target_pixmap.width() as usize,
             target_pixmap.height() as usize,
         );
+
         let (patch_width, patch_height) = (patch_image.width(), patch_image.height());
+
         let clipped_width = patch_width.min(target_width.saturating_sub(dest_x));
         let clipped_height = patch_height.min(target_height.saturating_sub(dest_y));
 
@@ -349,11 +374,13 @@ impl EventLoopRunner {
 
         let source_bytes: &[u8] = bytemuck::cast_slice(patch_image.pixels());
         let target_bytes = target_pixmap.data_as_u8_slice_mut();
+
         let row_bytes = clipped_width * 4;
 
         for row in 0..clipped_height {
             let source_offset = row * patch_width * 4;
             let target_offset = ((dest_y + row) * target_width + dest_x) * 4;
+
             target_bytes[target_offset..target_offset + row_bytes]
                 .copy_from_slice(&source_bytes[source_offset..source_offset + row_bytes]);
         }
@@ -383,10 +410,13 @@ impl EventLoopRunner {
             event_loop,
             &self.viewport_builder,
         )?);
+
         let softbuffer_context =
             Context::new(window.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
+
         let window_surface = Surface::new(&softbuffer_context, window.clone())
             .map_err(|err| anyhow::anyhow!("{err}"))?;
+
         let egui_winit_state = egui_winit::State::new(
             self.egui_context.clone(),
             egui::ViewportId::ROOT,
@@ -397,6 +427,7 @@ impl EventLoopRunner {
         );
 
         let physical_size = window.inner_size();
+
         let (width, height) = (
             (physical_size.width as u16).max(1),
             (physical_size.height as u16).max(1),
@@ -456,7 +487,9 @@ impl ApplicationHandler for EventLoopRunner {
         match self.next_repaint_at {
             Some(deadline) if deadline <= now => {
                 self.next_repaint_at = None;
+
                 event_loop.set_control_flow(ControlFlow::Wait);
+                
                 if let Some(active) = &self.active_window {
                     active.window.request_redraw();
                 }
