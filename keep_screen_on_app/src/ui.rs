@@ -2,8 +2,12 @@ use std::time::{Duration, Instant};
 
 use egui::Widget;
 
+use winit::window::Window;
+
 #[cfg(feature = "csd")]
-use egui_material_icons::icons::*;
+use material_icons;
+
+use crate::app;
 
 use screen_control_library::KeepScreenOn;
 
@@ -89,7 +93,7 @@ impl AppUI {
     }
 
     #[cfg(feature = "csd")]
-    fn window_decorations(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn window_decorations(&mut self, ui: &mut egui::Ui, window: &Window) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
@@ -125,32 +129,30 @@ impl AppUI {
                         }
 
                         if title_interaction.secondary_clicked()
-                            && let Some(winit_window) = frame.winit_window()
                             && let Some(pos) = ui.ctx().pointer_interact_pos()
                         {
-                            let scale_factor = winit_window.scale_factor();
+                            let scale_factor = window.scale_factor();
 
                             let pos = winit::dpi::LogicalPosition::new(pos.x, pos.y)
                                 .to_physical::<f64>(scale_factor);
 
-                            winit_window.show_window_menu(pos);
+                            window.show_window_menu(pos);
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::RIGHT), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.spacing_mut().button_padding = egui::Vec2::new(3.0, 2.0);
+
                             if ui
-                                .add(egui::Button::new(ICON_CLOSE).fill(egui::Color32::TRANSPARENT))
-                                .clicked()
-                            {
+                                .add(egui::Button::new(material_icons::icon_to_char(material_icons::Icon::Close).to_string())
+                                .fill(egui::Color32::TRANSPARENT)).clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
 
                             if ui
-                                .add(
-                                    egui::Button::new(ICON_MINIMIZE)
-                                        .fill(egui::Color32::TRANSPARENT),
-                                )
-                                .clicked()
-                            {
+                                .add(egui::Button::new(material_icons::icon_to_char(material_icons::Icon::Minimize).to_string())
+                                .fill(egui::Color32::TRANSPARENT))
+                                .clicked() {
                                 ui.ctx()
                                     .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                             }
@@ -305,11 +307,11 @@ impl AppUI {
     }
 }
 
-impl eframe::App for AppUI {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl app::App for AppUI {
+    fn ui(&mut self, ui: &mut egui::Ui, window: &Window) {
         #[cfg(feature = "csd")]
         {
-            self.window_decorations(ui, _frame);
+            self.window_decorations(ui, window);
         }
 
         #[cfg(not(feature = "csd"))]

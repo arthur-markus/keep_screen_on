@@ -1,9 +1,11 @@
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 compile_error!("This crate only supports Windows and Linux platforms.");
 
+mod app;
+mod backend;
 mod ui;
 
-use eframe::egui;
+use backend::Backend;
 
 fn adjust_window_size(original_size: [f32; 2], _scale_factor: f32) -> [f32; 2] {
     #[cfg(all(target_os = "linux", not(feature = "csd")))]
@@ -32,7 +34,7 @@ fn adjust_window_size(original_size: [f32; 2], _scale_factor: f32) -> [f32; 2] {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), anyhow::Error> {
     let scale_factor = display_info::DisplayInfo::all()
         .ok()
         .and_then(|display| display.into_iter().find(|d| d.is_primary))
@@ -43,33 +45,41 @@ fn main() -> eframe::Result<()> {
 
     let final_size = adjust_window_size(base_size, scale_factor);
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(final_size)
-            .with_max_inner_size(final_size)
-            .with_min_inner_size(final_size)
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_decorations(cfg!(not(feature = "csd")))
-            .with_app_id(env!("CARGO_PKG_NAME")),
-        run_and_return: false,
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size(final_size)
+        .with_max_inner_size(final_size)
+        .with_min_inner_size(final_size)
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_decorations(cfg!(not(feature = "csd")))
+        .with_app_id(env!("CARGO_PKG_NAME"))
+        .with_title("Keep Screen On");
 
-    eframe::run_native(
-        "Keep Screen On",
-        options,
+    Backend::new().run(
+        viewport,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            cc.set_visuals(egui::Visuals::dark());
+            cc.set_theme(egui::Theme::Dark);
 
             #[cfg(feature = "csd")]
             {
-                egui_material_icons::initialize(&cc.egui_ctx);
-                cc.egui_ctx.add_font(egui_material_icons::font_insert());
+                let mut fonts = egui::FontDefinitions::default();
+
+                fonts.font_data.insert(
+                    "material_icons".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_static(material_icons::FONT)),
+                );
+
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push("material_icons".to_owned());
+
+                cc.set_fonts(fonts);
             }
 
-            Ok(Box::new(ui::AppUI::new()))
+            Box::new(ui::AppUI::new())
         }),
     )?;
 
