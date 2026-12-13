@@ -35,6 +35,9 @@ fn adjust_window_size(original_size: [f32; 2], _scale_factor: f32) -> [f32; 2] {
 }
 
 fn main() -> Result<(), anyhow::Error> {
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/comm", env!("CARGO_PKG_NAME"));
+
     let scale_factor = display_info::DisplayInfo::all()
         .ok()
         .and_then(|display| display.into_iter().find(|d| d.is_primary))

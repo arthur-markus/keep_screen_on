@@ -22,6 +22,7 @@ impl KeepScreenOn {
     pub(crate) fn new() -> Self {
         let rt = Builder::new_multi_thread()
             .worker_threads(1)
+            .name("D-Bus Connection")
             .enable_all()
             .build()
             .expect("Failed to create an async runtime");
