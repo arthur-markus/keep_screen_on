@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dream_soft_render::{ClipRect, Color, Mesh, SoftwareRenderer, TextureId, Vertex};
-use egui::{ClippedPrimitive, ColorImage, ViewportCommand, epaint::Primitive};
+use egui::{ClippedPrimitive, ViewportCommand, epaint::Primitive};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -24,7 +24,7 @@ impl Backend {
 
     pub fn run(
         &mut self,
-        viewport: egui::ViewportBuilder,
+        viewport_builder: egui::ViewportBuilder,
         create_app: AppCreator,
     ) -> Result<(), anyhow::Error> {
         let egui_context = egui::Context::default();
@@ -32,24 +32,25 @@ impl Backend {
 
         let mut runner = EventLoopRunner {
             egui_context,
-            viewport_builder: viewport,
+            viewport_builder,
             app,
             active_window: None,
             renderer: SoftwareRenderer::default(),
             texture_ids: HashMap::new(),
-            next_repaint_at: None,
+            repaint_at: None,
         };
 
         let event_loop = EventLoop::new()?;
+
         event_loop.set_control_flow(ControlFlow::Wait);
         event_loop.run_app(&mut runner)?;
+
         Ok(())
     }
 }
 
 struct ActiveWindow {
     window: Rc<Window>,
-    _softbuffer_context: Context<Rc<Window>>,
     window_surface: Surface<Rc<Window>, Rc<Window>>,
     egui_winit_state: egui_winit::State,
 }
@@ -61,7 +62,7 @@ struct EventLoopRunner {
     active_window: Option<ActiveWindow>,
     renderer: SoftwareRenderer,
     texture_ids: HashMap<egui::TextureId, TextureId>,
-    next_repaint_at: Option<Instant>,
+    repaint_at: Option<Instant>,
 }
 
 impl EventLoopRunner {
@@ -71,8 +72,8 @@ impl EventLoopRunner {
         };
 
         let size = active.window.inner_size();
-        let (Some(w_nz), Some(h_nz)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
+
+        let (Some(w_nz), Some(h_nz)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return;
         };
 
@@ -81,6 +82,7 @@ impl EventLoopRunner {
         }
 
         let egui_input = active.egui_winit_state.take_egui_input(&active.window);
+
         let mut frame_output = self
             .egui_context
             .run_ui(egui_input, |ui| self.app.ui(ui, &active.window));
@@ -99,13 +101,9 @@ impl EventLoopRunner {
             Self::apply_window_commands(&root_viewport.commands, &active.window, event_loop);
 
             let delay = root_viewport.repaint_delay;
-            if delay > Duration::ZERO
-                && let Some(target) = Instant::now().checked_add(delay.min(Duration::from_hours(12)))
-            {
-                self.next_repaint_at = Some(
-                    self.next_repaint_at
-                        .map_or(target, |earlier| earlier.min(target)),
-                );
+
+            if delay > Duration::ZERO && let Some(target) = Instant::now().checked_add(delay.min(Duration::from_hours(12))) {
+                self.repaint_at = Some(self.repaint_at.map_or(target, |earlier| earlier.min(target)));
             }
         }
 
@@ -121,12 +119,12 @@ impl EventLoopRunner {
 
         let Ok(mut frame) = self
             .renderer
-            .begin_frame(size.width as usize, size.height as usize)
-        else {
+            .begin_frame(size.width as usize, size.height as usize) else {
             return;
         };
 
         frame.clear(Color::BLACK);
+
         Self::draw_primitives(&mut frame, &self.texture_ids, primitives, pixels_per_point);
 
         let Ok(mut surface_buffer) = active.window_surface.buffer_mut() else {
@@ -163,9 +161,9 @@ impl EventLoopRunner {
                 (clipped.clip_rect.max.y * pixels_per_point).ceil().max(0.0) as u32,
             );
 
-            vertices.clear();
             vertices.extend(mesh.vertices.iter().map(|v| {
                 let [r, g, b, a] = v.color.to_array();
+                
                 Vertex::new(
                     [v.pos.x * pixels_per_point, v.pos.y * pixels_per_point],
                     [v.uv.x, v.uv.y],
@@ -189,18 +187,15 @@ impl EventLoopRunner {
         texture_ids: &mut HashMap<egui::TextureId, TextureId>,
         textures_delta: &mut egui::TexturesDelta,
     ) {
-        let image_bytes = |image: &ColorImage| -> Vec<u8> {
-            image
-                .pixels()
-                .iter()
-                .flat_map(|pixel| pixel.to_array())
-                .collect()
-        };
-
         for (egui_id, image_deltas) in &textures_delta.set {
             for image_delta in image_deltas {
                 let egui::ImageData::Color(image) = &image_delta.image;
-                let pixels = image_bytes(image);
+
+                let pixels: Vec<u8> = image
+                .pixels()
+                .iter()
+                .flat_map(|pixel| pixel.to_array())
+                .collect();
 
                 if let Some([x, y]) = image_delta.pos {
                     if let Some(&texture_id) = texture_ids.get(egui_id) {
@@ -244,7 +239,7 @@ impl EventLoopRunner {
             match command {
                 ViewportCommand::StartDrag => {
                     let _ = window.drag_window();
-                }
+                },
                 ViewportCommand::Minimized(minimized) => window.set_minimized(*minimized),
                 ViewportCommand::Maximized(maximized) => window.set_maximized(*maximized),
                 ViewportCommand::Close => event_loop.exit(),
@@ -259,10 +254,13 @@ impl EventLoopRunner {
             event_loop,
             &self.viewport_builder,
         )?);
+
         let softbuffer_context =
             Context::new(window.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
+
         let window_surface = Surface::new(&softbuffer_context, window.clone())
             .map_err(|err| anyhow::anyhow!("{err}"))?;
+
         let egui_winit_state = egui_winit::State::new(
             self.egui_context.clone(),
             egui::ViewportId::ROOT,
@@ -274,7 +272,6 @@ impl EventLoopRunner {
 
         Ok(ActiveWindow {
             window,
-            _softbuffer_context: softbuffer_context,
             window_surface,
             egui_winit_state,
         })
@@ -309,7 +306,7 @@ impl ApplicationHandler for EventLoopRunner {
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
                 return;
-            }
+            },
             _ => {}
         }
 
@@ -321,14 +318,16 @@ impl ApplicationHandler for EventLoopRunner {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
-        match self.next_repaint_at {
+        match self.repaint_at {
             Some(deadline) if deadline <= now => {
-                self.next_repaint_at = None;
+                self.repaint_at = None;
+
                 event_loop.set_control_flow(ControlFlow::Wait);
+
                 if let Some(active) = &self.active_window {
                     active.window.request_redraw();
                 }
-            }
+            },
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
