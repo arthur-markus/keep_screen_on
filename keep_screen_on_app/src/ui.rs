@@ -169,6 +169,7 @@ impl AppUI {
     fn client_area(&mut self, ui: &mut egui::Ui, frame: egui::Frame) {
         let ctx = ui.ctx();
 
+        #[cfg(not(feature = "csd"))]
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
@@ -186,9 +187,9 @@ impl AppUI {
                         self.did_error_occur = true;
                     }
                 }
+            } else {
+                ctx.request_repaint_after(self.wrap_up_time.duration_since(Instant::now()));
             }
-
-            ctx.request_repaint_after(self.wrap_up_time.duration_since(Instant::now()));
         }
 
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {

@@ -28,6 +28,7 @@ impl Backend {
         create_app: AppCreator,
     ) -> Result<(), anyhow::Error> {
         let egui_context = egui::Context::default();
+
         let app = create_app(&egui_context);
 
         let mut runner = EventLoopRunner {
@@ -89,10 +90,6 @@ impl EventLoopRunner {
 
         let pixels_per_point = frame_output.pixels_per_point;
 
-        if self.egui_context.has_requested_repaint() {
-            active.window.request_redraw();
-        }
-
         active
             .egui_winit_state
             .handle_platform_output(&active.window, frame_output.platform_output);
@@ -100,14 +97,22 @@ impl EventLoopRunner {
         if let Some(root_viewport) = frame_output.viewport_output.get(&egui::ViewportId::ROOT) {
             Self::apply_window_commands(&root_viewport.commands, &active.window, event_loop);
 
-            let delay = root_viewport.repaint_delay;
+            match root_viewport.repaint_delay {
+                Duration::ZERO => {
+                    self.repaint_at = None;
 
-            if delay > Duration::ZERO && let Some(target) = Instant::now().checked_add(delay.min(Duration::from_hours(12))) {
-                self.repaint_at = Some(self.repaint_at.map_or(target, |earlier| earlier.min(target)));
+                    active.window.request_redraw();
+                },
+                Duration::MAX => {
+                    self.repaint_at = None;
+                },
+                delay => {
+                    self.repaint_at = Instant::now().checked_add(delay);
+                }
             }
         }
 
-        Self::sync_textures(
+        let textures_to_free = Self::upload_textures(
             &mut self.renderer,
             &mut self.texture_ids,
             &mut frame_output.textures_delta,
@@ -117,28 +122,27 @@ impl EventLoopRunner {
             .egui_context
             .tessellate(frame_output.shapes, pixels_per_point);
 
-        let Ok(mut frame) = self
-            .renderer
-            .begin_frame(size.width as usize, size.height as usize) else {
-            return;
-        };
+        match self.renderer.begin_frame(size.width as usize, size.height as usize) {
+            Ok(mut frame) => {
+                frame.clear(Color::BLACK);
 
-        frame.clear(Color::BLACK);
+                Self::draw_primitives(&mut frame, &self.texture_ids, primitives, pixels_per_point);
 
-        Self::draw_primitives(&mut frame, &self.texture_ids, primitives, pixels_per_point);
+                if let Ok(mut surface_buffer) = active.window_surface.buffer_mut() {
+                    for (target_pixel, &[red, green, blue, _alpha]) in surface_buffer
+                        .iter_mut()
+                        .zip(frame.surface().pixels.as_chunks::<4>().0)
+                    {
+                        *target_pixel = u32::from_be_bytes([0, red, green, blue]);
+                    }
 
-        let Ok(mut surface_buffer) = active.window_surface.buffer_mut() else {
-            return;
-        };
-
-        for (target_pixel, &[red, green, blue, _alpha]) in surface_buffer
-            .iter_mut()
-            .zip(frame.surface().pixels.as_chunks::<4>().0)
-        {
-            *target_pixel = u32::from_be_bytes([0, red, green, blue]);
+                    let _ = surface_buffer.present();
+                }
+            },
+            Err(err) => eprintln!("Failed to begin software render frame: {err}"),
         }
 
-        let _ = surface_buffer.present();
+        Self::free_textures(&mut self.renderer, &mut self.texture_ids, textures_to_free);
     }
 
     fn draw_primitives(
@@ -161,9 +165,11 @@ impl EventLoopRunner {
                 (clipped.clip_rect.max.y * pixels_per_point).ceil().max(0.0) as u32,
             );
 
+            vertices.clear();
+
             vertices.extend(mesh.vertices.iter().map(|v| {
                 let [r, g, b, a] = v.color.to_array();
-                
+
                 Vertex::new(
                     [v.pos.x * pixels_per_point, v.pos.y * pixels_per_point],
                     [v.uv.x, v.uv.y],
@@ -171,63 +177,81 @@ impl EventLoopRunner {
                 )
             }));
 
-            let _ = frame.mesh(
+            if let Err(err) = frame.mesh(
                 Mesh {
                     vertices: &vertices,
                     indices: &mesh.indices,
                     texture: texture_ids.get(&mesh.texture_id).copied(),
                 },
                 clip,
-            );
+            ) {
+                eprintln!("Failed to render mesh: {err}");
+            }
         }
     }
 
-    fn sync_textures(
+    fn upload_textures(
         renderer: &mut SoftwareRenderer,
         texture_ids: &mut HashMap<egui::TextureId, TextureId>,
         textures_delta: &mut egui::TexturesDelta,
-    ) {
+    ) -> Vec<egui::TextureId> {
         for (egui_id, image_deltas) in &textures_delta.set {
             for image_delta in image_deltas {
                 let egui::ImageData::Color(image) = &image_delta.image;
 
                 let pixels: Vec<u8> = image
-                .pixels()
-                .iter()
-                .flat_map(|pixel| pixel.to_array())
-                .collect();
+                    .pixels()
+                    .iter()
+                    .flat_map(|pixel| pixel.to_array())
+                    .collect();
 
                 if let Some([x, y]) = image_delta.pos {
-                    if let Some(&texture_id) = texture_ids.get(egui_id) {
-                        let _ = renderer.update_texture(
+                    if let Some(&texture_id) = texture_ids.get(egui_id)
+                        && let Err(err) = renderer.update_texture(
                             texture_id,
                             x,
                             y,
                             image.width(),
                             image.height(),
                             &pixels,
-                        );
+                        )
+                    {
+                        eprintln!("Failed to update texture {egui_id:?}: {err}");
                     }
                 } else {
-                    if let Some(old_id) = texture_ids.remove(egui_id) {
-                        let _ = renderer.free_texture(old_id);
+                    if let Some(old_id) = texture_ids.remove(egui_id)
+                        && let Err(err) = renderer.free_texture(old_id) {
+                        eprintln!("Failed to free replaced texture {egui_id:?}: {err}");
                     }
-                    if let Ok(new_id) =
-                        renderer.create_texture(image.width(), image.height(), &pixels)
-                    {
-                        texture_ids.insert(*egui_id, new_id);
+
+                    match renderer.create_texture(image.width(), image.height(), &pixels) {
+                        Ok(new_id) => {
+                            texture_ids.insert(*egui_id, new_id);
+                        },
+                        Err(err) => eprintln!("Failed to create texture {egui_id:?}: {err}"),
                     }
                 }
             }
         }
 
-        for egui_id in &textures_delta.free {
-            if let Some(texture_id) = texture_ids.remove(egui_id) {
-                let _ = renderer.free_texture(texture_id);
-            }
-        }
+        let textures_to_free = textures_delta.free.drain().collect();
 
         textures_delta.clear();
+
+        textures_to_free
+    }
+
+    fn free_textures(
+        renderer: &mut SoftwareRenderer,
+        texture_ids: &mut HashMap<egui::TextureId, TextureId>,
+        textures_to_free: Vec<egui::TextureId>,
+    ) {
+        for egui_id in textures_to_free {
+            if let Some(texture_id) = texture_ids.remove(&egui_id)
+                && let Err(err) = renderer.free_texture(texture_id) {
+                eprintln!("Failed to free texture {egui_id:?}: {err}");
+            }
+        }
     }
 
     fn apply_window_commands(
@@ -237,7 +261,7 @@ impl EventLoopRunner {
     ) {
         for command in commands {
             match command {
-                ViewportCommand::StartDrag => {
+                ViewportCommand::StartDrag if window.has_focus() => {
                     let _ = window.drag_window();
                 },
                 ViewportCommand::Minimized(minimized) => window.set_minimized(*minimized),
@@ -285,7 +309,11 @@ impl ApplicationHandler for EventLoopRunner {
         }
 
         match self.init_window(event_loop) {
-            Ok(active_window) => self.active_window = Some(active_window),
+            Ok(active_window) => {
+                active_window.window.request_redraw();
+
+                self.active_window = Some(active_window)
+            },
             Err(_) => event_loop.exit(),
         }
     }
@@ -329,7 +357,7 @@ impl ApplicationHandler for EventLoopRunner {
                 }
             },
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            _ => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 

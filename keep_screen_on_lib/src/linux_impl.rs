@@ -23,7 +23,7 @@ impl KeepScreenOn {
         let rt = Builder::new_multi_thread()
             .worker_threads(1)
             .name("D-Bus Communication")
-            .thread_name("dbus-communication")
+            .thread_name("dbus-worker")
             .enable_all()
             .build()
             .expect("Failed to create an async runtime");
@@ -48,7 +48,7 @@ impl KeepScreenOn {
         self.rt.block_on(async {
             let proxy = ScreenSaverProxy::new(&self.conn)
                 .await
-                .expect("Failed to create a D-Bus Proxy");
+                .context("Failed to create a D-Bus Proxy")?;
 
             if enable {
                 if self.cookie.is_none() {
