@@ -279,6 +279,8 @@ impl EventLoopRunner {
             &self.viewport_builder,
         )?);
 
+        window.set_theme(Some(winit::window::Theme::Dark));
+
         let softbuffer_context =
             Context::new(window.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
 

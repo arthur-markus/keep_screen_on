@@ -11,8 +11,7 @@ use screen_control_library::KeepScreenOn;
 pub struct AppUI {
     current_mode: CurrentMode,
     current_state: CurrentState,
-    duration_value: u32,
-    duration_unit: DurationUnit,
+    duration: DurationUnit,
     backend: KeepScreenOn,
     wrap_up_time: Instant,
     status_text: String,
@@ -33,11 +32,9 @@ enum CurrentMode {
     Timed,
 }
 
-#[derive(Default, PartialEq)]
 enum DurationUnit {
-    #[default]
-    Minutes,
-    Hours,
+    Minutes(u32),
+    Hours(u32),
 }
 
 #[cfg(not(feature = "csd"))]
@@ -62,8 +59,7 @@ impl AppUI {
         Self {
             current_mode: CurrentMode::default(),
             current_state: CurrentState::default(),
-            duration_value: 1,
-            duration_unit: DurationUnit::default(),
+            duration: DurationUnit::Minutes(1),
             backend: KeepScreenOn::default(),
             wrap_up_time: Instant::now(),
             status_text: "Ready".into(),
@@ -211,33 +207,33 @@ impl AppUI {
                         ui.add_enabled_ui(self.current_mode == CurrentMode::Timed, |ui| {
                             ui.add(egui::Label::new("Duration: ").selectable(false));
 
-                            if self.duration_unit == DurationUnit::Hours {
-                                self.duration_value = std::cmp::min(12, self.duration_value);
+                            match &mut self.duration {
+                                DurationUnit::Minutes(value) => {
+                                    egui::DragValue::new(value).range(1..=60).ui(ui);
+                                },
+                                DurationUnit::Hours(value) => {
+                                    egui::DragValue::new(value).range(1..=12).ui(ui);
+                                },
                             }
 
-                            egui::DragValue::new(&mut self.duration_value)
-                                .range(match self.duration_unit {
-                                    DurationUnit::Minutes => 1..=60,
-                                    DurationUnit::Hours => 1..=12,
-                                })
-                                .ui(ui);
+                            let value = match self.duration {
+                                DurationUnit::Minutes(value) => value,
+                                DurationUnit::Hours(value) => value.min(12)
+                            };
 
                             egui::ComboBox::from_label("")
-                                .selected_text(match self.duration_unit {
-                                    DurationUnit::Minutes => "Minutes",
-                                    DurationUnit::Hours => "Hours",
+                                .selected_text(match self.duration {
+                                    DurationUnit::Minutes(_) => "Minutes",
+                                    DurationUnit::Hours(_) => "Hours",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.duration_unit,
-                                        DurationUnit::Minutes,
-                                        "Minutes",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.duration_unit,
-                                        DurationUnit::Hours,
-                                        "Hours",
-                                    );
+                                    if ui.selectable_label(matches!(self.duration, DurationUnit::Minutes(_)), "Minutes").clicked() {
+                                        self.duration = DurationUnit::Minutes(value);
+                                    }
+
+                                    if ui.selectable_label(matches!(self.duration, DurationUnit::Hours(_)), "Hours").clicked() {
+                                        self.duration = DurationUnit::Hours(value);
+                                    }
                                 });
                         });
                     });
@@ -265,15 +261,9 @@ impl AppUI {
                             },
                             CurrentState::Disabled => match self.backend.enable() {
                                 Ok(_) => {
-                                    self.wrap_up_time = match self.duration_unit {
-                                        DurationUnit::Minutes => {
-                                            Instant::now()
-                                                + Duration::from_mins(self.duration_value.into())
-                                        }
-                                        DurationUnit::Hours => {
-                                            Instant::now()
-                                                + Duration::from_hours(self.duration_value.into())
-                                        }
+                                    self.wrap_up_time = Instant::now() + match self.duration {
+                                        DurationUnit::Minutes(value) => Duration::from_mins(value.into()),
+                                        DurationUnit::Hours(value) => Duration::from_hours(value.into())
                                     };
 
                                     self.current_state = CurrentState::Enabled;
