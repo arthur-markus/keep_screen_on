@@ -7,51 +7,16 @@ mod ui;
 
 use backend::Backend;
 
-fn adjust_window_size(original_size: [f32; 2], _scale_factor: f32) -> [f32; 2] {
-    #[cfg(all(target_os = "linux", not(feature = "csd")))]
-    {
-        if ui::is_gnome_desktop() {
-            [
-                original_size[0] + (5.0 * _scale_factor),
-                original_size[1] + (3.0 * _scale_factor),
-            ]
-        } else {
-            original_size
-        }
-    }
-
-    #[cfg(feature = "csd")]
-    {
-        [
-            original_size[0] + (4.0 * _scale_factor),
-            original_size[1] + (27.0 * _scale_factor),
-        ]
-    }
-
-    #[cfg(all(not(target_os = "linux"), not(feature = "csd")))]
-    {
-        original_size
-    }
-}
-
 fn main() -> Result<(), anyhow::Error> {
     #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/comm", env!("CARGO_PKG_NAME"));
 
-    let scale_factor = display_info::DisplayInfo::all()
-        .ok()
-        .and_then(|display| display.into_iter().find(|d| d.is_primary))
-        .map(|primary| primary.scale_factor)
-        .unwrap_or(1.0);
-
-    let base_size = [223.0 * scale_factor, 121.0 * scale_factor];
-
-    let final_size = adjust_window_size(base_size, scale_factor);
+    let base_size = [225.0, 147.0];
 
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size(final_size)
-        .with_max_inner_size(final_size)
-        .with_min_inner_size(final_size)
+        .with_inner_size(base_size)
+        .with_max_inner_size(base_size)
+        .with_min_inner_size(base_size)
         .with_resizable(false)
         .with_maximize_button(false)
         .with_decorations(cfg!(not(feature = "csd")))
